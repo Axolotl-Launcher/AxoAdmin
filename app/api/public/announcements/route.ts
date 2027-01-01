@@ -1,26 +1,34 @@
-import { db, failure } from "@/lib/announcements/server";
-import type { Announcement } from "@/lib/announcements/schema";
+import { failure, publicAnnouncementsFetch } from "@/lib/announcements/server";
 
-const fields = "id,title,summary,content,type,priority,starts_at,ends_at,target_version,target_channel,action_label,action_url,published_at,updated_at";
-const rank = { low: 0, normal: 1, high: 2, critical: 3 };
+// Kept identical to the historical AxoAdmin legacy public route so launcher v1
+// clients and CDN caching behave the same after the switch to the announcements service.
+const LEGACY_CACHE_CONTROL = "public, max-age=7200, s-maxage=7200, stale-while-revalidate=86400";
+const LEGACY_CDN_CACHE_CONTROL = "public, max-age=7200";
+
 export async function GET(request: Request) {
   try {
-    const now = new Date().toISOString();
-    const params = new URLSearchParams({ select: fields, status: "eq.published", starts_at: "lte." + now, or: "(ends_at.is.null,ends_at.gt." + now + ")", order: "published_at.desc", limit: "200" });
-    const rows: Announcement[] = await (await db("announcements?" + params)).json();
-    const query = new URL(request.url).searchParams;
-    const announcements = rows.filter(item => (!item.target_version || item.target_version === query.get("version")) && (!item.target_channel || item.target_channel === query.get("channel"))).sort((first, second) => rank[second.priority] - rank[first.priority]);
-    return Response.json(
-      { announcements },
-      {
+    const upstream = await publicAnnouncementsFetch(request);
+    if (!upstream.ok) {
+      return new Response(await upstream.text(), {
+        status: upstream.status,
         headers: {
-          "Cache-Control": "public, max-age=7200, s-maxage=7200, stale-while-revalidate=86400",
-          "Cloudflare-CDN-Cache-Control": "public, max-age=7200",
-          "CDN-Cache-Control": "public, max-age=7200",
+          "Content-Type": upstream.headers.get("content-type") ?? "application/json; charset=utf-8",
+          "Cache-Control": "no-store",
           "Access-Control-Allow-Origin": "*",
         },
-      }
-    );
+      });
+    }
+    const headers = new Headers({
+      "Content-Type": upstream.headers.get("content-type") ?? "application/json; charset=utf-8",
+      "Cache-Control": upstream.headers.get("cache-control") ?? LEGACY_CACHE_CONTROL,
+      "Cloudflare-CDN-Cache-Control": upstream.headers.get("cloudflare-cdn-cache-control") ?? LEGACY_CDN_CACHE_CONTROL,
+      "CDN-Cache-Control": upstream.headers.get("cdn-cache-control") ?? LEGACY_CDN_CACHE_CONTROL,
+      "Access-Control-Allow-Origin": "*",
+    });
+    const etag = upstream.headers.get("etag");
+    if (etag) headers.set("ETag", etag);
+    if (upstream.status === 304) return new Response(null, { status: 304, headers });
+    return new Response(await upstream.text(), { status: upstream.status, headers });
   } catch (error) {
     const response = failure(error);
     response.headers.set("Cache-Control", "no-store");

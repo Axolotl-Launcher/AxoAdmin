@@ -15,31 +15,50 @@ Axolotl 统一管理中心，独立于旧遥测 Dashboard，使用 Next.js、Rea
 - `SPONSOR_GATEWAY_ORIGIN`、`TELEMETRY_ADMIN_ORIGIN`：服务端可访问的上游 origin，分别提供 `/api/admin/*` 对应 API。
 - `SPONSOR_GATEWAY_ADMIN_TOKEN`：Sponsor Gateway 管理令牌，仅作为 Vercel Secret 配置，不提交代码或 `.env.local`。
 - `UPDATE_SERVER_ORIGIN`、`UPDATE_SERVER_ADMIN_TOKEN`：Axolotl Update Server 的 origin 与 `/api/admin/*` 管理令牌；令牌仅作为 Vercel Secret 配置，不要与 Sponsor Gateway 令牌复用。上游不可达时可另配 `UPDATE_SERVER_DIRECT_ORIGIN` 直连入口。
+- `ANNOUNCEMENTS_ORIGIN`、`ANNOUNCEMENTS_ADMIN_TOKEN`：公告服务 origin 与 `/v1/admin/announcements/*` 管理令牌；令牌仅作为 Vercel Secret 配置，禁止暴露给浏览器。
 
 Cloudflare Access 必须保护管理页面及 `/api/admin/*`，并使用 GitHub `axolotl-launcher` 组织策略。仅公开公告读取路径 `/api/public/announcements` 需要允许启动器匿名读取，不能被 Access 或 Vercel 登录页拦截；不要放开管理 API。Access 到 Vercel 的请求必须保留 `CF-Access-Jwt-Assertion`；应用会在服务端校验 issuer、audience 和 RS256 签名。仓库不包含 Vercel、Cloudflare 或 Verso 的远端配置，平台配置需要在对应控制台完成。
 
 未认证请求返回 401，缺少生产配置或上游不可达返回 503；这些状态不会再伪装成“已认证”。应用内 `/login` 仅作为兼容入口，会直接重定向到受 Cloudflare Access 保护的 `/`；由 Cloudflare edge 生成动态登录 challenge、处理身份提供商回调并写入授权 Cookie，应用不猜测或伪造 `/cdn-cgi/access/login`。退出使用 Cloudflare Team 域名的 logout endpoint。
 
-## Supabase 与公告
+## 公告服务
 
-在本地环境及部署平台配置以下变量：
+公告管理页（`/announcements`）与公开读取接口 `/api/public/announcements` 均由服务端代理访问独立的公告服务（`axl-cloud-service` 的 `announcements`），不再读写 Supabase `announcements` 表。本地环境及部署平台需要配置：
 
-- `NEXT_PUBLIC_SUPABASE_URL`：Supabase 项目 URL。
-- `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY`：供浏览器和 SSR 客户端使用的公开密钥。
-- `SUPABASE_SERVICE_ROLE_KEY`：公告 API 专用的服务端密钥，禁止添加 `NEXT_PUBLIC_` 前缀或提交到仓库。
-- `SUPABASE_URL`：可选的服务端 URL 覆盖；未配置时使用公开项目 URL。两种密钥必须属于同一项目。
+- `ANNOUNCEMENTS_ORIGIN`：公告服务 origin，例如 `http://127.0.0.1:8081`。
+- `ANNOUNCEMENTS_ADMIN_TOKEN`：公告服务管理接口 Bearer 令牌，仅作为服务端配置/Vercel Secret，禁止添加 `NEXT_PUBLIC_` 前缀或提交到仓库；令牌永远不下发给浏览器。
 
-目标数据库需要先应用 `supabase/migrations/20260905130646_create_announcements.sql`。公开密钥不能代替 service-role 密钥；公告表不允许浏览器直接访问，管理操作仍通过 Cloudflare Access 保护的服务端 API 完成。
+任一变量缺失时，公告管理接口与公开读取接口均返回 503（错误码 `announcements_unconfigured`）。管理接口复用 Cloudflare Access 会话做鉴权，`X-Axl-Operator` 由服务端从会话身份（邮箱优先，否则姓名）注入，不接受浏览器传入；错误统一映射为 `{ error: { code, message, details? } }`。公开读取 `/api/public/announcements` 不需要 Access，保持 `version`、`channel=stable|beta` 查询参数、`{ announcements: [...] }` 响应结构、`Cache-Control: public, max-age=7200, s-maxage=7200, stale-while-revalidate=86400`、`Cloudflare-CDN-Cache-Control: public, max-age=7200`、`CDN-Cache-Control: public, max-age=7200` 与 `Access-Control-Allow-Origin: *`；异常时返回 `Cache-Control: no-store` 与 CORS 头。
 
-Supabase registry 生成的 `lib/client.ts`、`lib/server.ts` 可用于浏览器及 SSR 客户端。`lib/middleware.ts` 是未启用的 Supabase Auth 示例，不应直接注册为项目中间件：本项目使用 Cloudflare Access，而不是 Supabase Auth 登录。
+公告管理页使用列表查看公告，支持按状态（`draft`/`scheduled`/`active`/`expired`/`withdrawn`）筛选与关键词搜索，通过弹窗创建或编辑内容，并通过行操作菜单发布、撤回或删除（仅草稿可删除）。保存现有公告不会自动改变发布状态；编辑与行操作都会携带当前版本号（`revision` 与 `If-Match`）。若服务端返回 409 `revision_conflict`（其他管理员已修改公告），界面会提示冲突并自动重新加载列表，需要重新打开编辑；删除非草稿公告会被服务端拒绝（`announcement_not_draft`）。
 
-公告管理页使用列表查看公告，通过弹窗创建或编辑内容，并通过行操作菜单发布、撤回、归档或删除。保存现有公告不会自动改变发布状态。
+编辑器字段对应公告服务的 `AnnouncementWrite`：
 
-正文支持 Markdown，可点击“预览正文”实时查看渲染结果。`lib/announcements/markdown.ts` 对齐启动器 `packages/utils/parse.ts` 的 Markdown 配置和 HTML 安全过滤规则，升级时应同步检查；管理面板只预览正文，不承诺复刻启动器主题、字体与弹窗尺寸。Popup 展示纯文本摘要，点击“查看公告”后才显示完整 Markdown 正文。
+- 展示位置 `placements`（`banner` / `list`，至少一项）、优先级 `priority`（`low`/`normal`/`high`/`critical`）、类型 `type`（`modal`/`notification`/未指定）。
+- 投放时间 `starts_at`、`ends_at`（本地时间输入，可留空并提交 `null`）。
+- `default_lang` 默认语言（必须是某项翻译的语言，默认 `zh-CN`）；`notify_on_edit`（编辑非草稿公告时显示，开启后保存会按服务端规则递增 `notify_revision`）。
+- 投放条件 `targeting`：“全部用户”发送 `{all:true}`；“指定条件”支持渠道（`release`/`beta`/`canary`）、客户端版本范围（SemVer 范围，如 `>=1.0.0 <2.0.0`）、平台（`windows`/`linux`/`darwin`）、包类型（逗号分隔）与推荐版本范围；留空的条件会被省略，全部留空时同样发送 `{all:true}`。
+- 翻译 `translations`：至少一种语言；每种语言包含语言标签（BCP 47 风格、同一公告内唯一）、标题、摘要、Markdown 正文（可切换实时预览）与可选按钮文字/链接（同时填写，仅 HTTP/HTTPS，不允许凭据或片段）。移除语言时默认语言会自动切换到仍存在的语言。
+
+正文支持 Markdown，可点击“实时预览”查看渲染结果。`lib/announcements/markdown.ts` 对齐启动器 `packages/utils/parse.ts` 的 Markdown 配置和 HTML 安全过滤规则，升级时应同步检查；管理面板只预览正文，不承诺复刻启动器主题、字体与弹窗尺寸。Popup 展示纯文本摘要，点击“查看公告”后才显示完整 Markdown 正文。
 
 “可选外部链接按钮”的文字和 URL 应同时填写；均留空时不增加额外按钮。启动器仍自带关闭和查看公告操作。启动器开发者设置提供启动弹窗和 Popup 两种本地样式预览，可切换是否包含额外链接按钮，不改变真实公告的缓存及已读状态。此入口仅用于开发者调试，不加入首次使用引导。
 
-Vercel 项目 Settings → Environment Variables 中应为 Production 配置公告变量及现有 Access 变量，按需另配 Preview；修改后重新部署。生产环境不要启用 `AXOADMIN_MOCK_AUTH`。启动器若不使用默认公告域名，可在启动器构建环境配置 `VITE_AXO_ANNOUNCEMENTS_URL`；它不是 AxoAdmin 的 Vercel 环境变量。
+### 从 Supabase 一次性迁移
+
+旧 Supabase `announcements` 表退役后，可先导出所有行（例如 `GET /rest/v1/announcements?select=*`），再转换为 `AnnouncementWrite` 逐条 `POST /v1/admin/announcements` 到公告服务。字段映射：`title`/`summary`/`content`/`action_label`/`action_url` 映射到 `translations` 中 `lang=zh-CN` 的一条翻译（`content` → `content_markdown`）；`type` 与 `priority` 原样保留；`placements` 默认 `["banner","list"]`；`target_version` 转为 `targeting.version_range: "=<version>"`（需为合法 SemVer），`target_channel` 的 `stable`/`beta` 转为 `targeting.channels` 的 `release`/`beta`，两者都为空时使用 `{all:true}`。状态映射：`draft` 保持草稿；`published` 创建后调用 publish；`archived` 创建后 publish 再 withdraw（或按需只保留草稿）。仓库提供 `scripts/migrate-supabase-announcements.mjs`：默认只读预览转换结果，传入 `--execute` 才写入公告服务，也支持 `--file <export.json>` 从本地 JSON 迁移；详见脚本头部注释。
+
+### Supabase 与审计日志
+
+Supabase 现在仅用于平台审计日志（`audit_logs` 表，`lib/audit.ts` 与 `/api/admin/audit-logs`）以及未启用的 Supabase Auth 客户端示例：
+
+- `SUPABASE_URL`：可选的服务端 URL 覆盖；未配置时使用公开项目 URL。
+- `SUPABASE_SERVICE_ROLE_KEY`：审计日志 API 专用的服务端密钥，禁止添加 `NEXT_PUBLIC_` 前缀或提交到仓库。
+- `NEXT_PUBLIC_SUPABASE_URL`、`NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY`：仅供 `lib/client.ts`、`lib/server.ts`、`lib/middleware.ts` 等未启用的 Supabase 客户端/示例读取；公告不再使用这些变量。
+
+审计日志数据库需要先应用 `supabase/migrations/20260906100000_create_audit_logs.sql`。公开密钥不能代替 service-role 密钥；审计日志表不允许浏览器直接访问。`lib/middleware.ts` 是未启用的 Supabase Auth 示例，不应直接注册为项目中间件：本项目使用 Cloudflare Access，而不是 Supabase Auth 登录。
+
+Vercel 项目 Settings → Environment Variables 中应为 Production 配置公告服务变量（`ANNOUNCEMENTS_ORIGIN`、`ANNOUNCEMENTS_ADMIN_TOKEN`）、审计日志 Supabase 变量及现有 Access 变量，按需另配 Preview；修改后重新部署。生产环境不要启用 `AXOADMIN_MOCK_AUTH`。启动器若不使用默认公告域名，可在启动器构建环境配置 `VITE_AXO_ANNOUNCEMENTS_URL`；它不是 AxoAdmin 的 Vercel 环境变量。
 
 ## 更新服务
 
@@ -64,6 +83,7 @@ Update Server 需运行统计 API v2 并应用 `00003_statistics`。14 天游标
 ## 模块
 
 - 工作台
+- 公告
 - 遥测中心
 - 更新
 - 赞助与权益

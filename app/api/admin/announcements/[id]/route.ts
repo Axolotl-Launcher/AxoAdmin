@@ -1,42 +1,87 @@
-import { z } from "zod";
-import { db, admin, body, failure, AnnouncementError } from "@/lib/announcements/server";
-import { announcementInput, type Announcement } from "@/lib/announcements/schema";
+import {
+  AnnouncementError,
+  admin,
+  announcementsFetch,
+  assertAnnouncementId,
+  body,
+  failure,
+  jsonResponse,
+  operatorFromSession,
+  revisionFromRequest,
+} from "@/lib/announcements/server";
+import { announcementWriteSchema, type AdminAnnouncement } from "@/lib/announcements/schema";
+import { defaultTranslationOf } from "@/lib/announcements/form";
 import { recordAudit } from "@/lib/audit";
 
 type Context = { params: Promise<{ id: string }> };
-async function path(context: Context) {
-  return "announcements?id=eq." + z.string().uuid().parse((await context.params).id);
-}
-export async function PATCH(request: Request, context: Context) {
-  try {
-    await admin(request);
-    const location = await path(context);
-    const current: Announcement | undefined = (await (await db(location)).json())[0];
-    if (!current) throw new AnnouncementError("公告不存在", 404);
-    const input = await body(request);
-    let patch: Record<string, unknown>;
-    if ("action" in input) {
-      const { action } = z.object({ action: z.enum(["publish", "archive", "draft"]) }).strict().parse(input);
-      if (action === "publish" && current.ends_at && Date.parse(current.ends_at) <= Date.now()) throw new AnnouncementError("公告已过期，请先修改结束时间", 400);
-      patch = { status: action === "publish" ? "published" : action === "archive" ? "archived" : "draft" };
-      if (action === "publish" && current.status !== "published") patch.published_at = new Date().toISOString();
-    } else {
-      patch = announcementInput.parse(input);
-      patch.starts_at ??= new Date().toISOString();
-    }
-    const response = await db(location, { method: "PATCH", headers: { Prefer: "return=representation" }, body: JSON.stringify({ ...patch, updated_at: new Date().toISOString() }) });
-    const updated = (await response.json())[0];
-    await recordAudit(request, "update", "announcement", updated.id, { title: updated.title });
-    return Response.json(updated);
-  } catch (error) { return failure(error); }
-}
-export async function DELETE(request: Request, context: Context) {
-  try {
-    await admin(request);
-    const response = await db(await path(context), { method: "DELETE", headers: { Prefer: "return=representation" } });
-    if (!(await response.json()).length) throw new AnnouncementError("公告不存在", 404);
-    await recordAudit(request, "delete", "announcement", (await context.params).id);
-    return new Response(null, { status: 204 });
-  } catch (error) { return failure(error); }
+
+async function idFrom(context: Context) {
+  return assertAnnouncementId((await context.params).id);
 }
 
+function upstreamPath(id: string, suffix = "") {
+  return `/v1/admin/announcements/${encodeURIComponent(id)}${suffix}`;
+}
+
+function asRecord(value: unknown): Record<string, unknown> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw new AnnouncementError("无效 JSON", 400, "invalid_json");
+  }
+  return value as Record<string, unknown>;
+}
+
+export async function PATCH(request: Request, context: Context) {
+  try {
+    const session = await admin(request);
+    const id = await idFrom(context);
+    const record = asRecord(await body(request));
+    const revision = revisionFromRequest(request, record, { required: true });
+    const payload = { ...record };
+    delete payload.revision;
+    const input = announcementWriteSchema.parse(payload);
+    const updated = await announcementsFetch<AdminAnnouncement>({
+      method: "PATCH",
+      path: upstreamPath(id),
+      body: input,
+      operator: operatorFromSession(session),
+      ifMatch: revision,
+    });
+    await recordAudit(request, "update", "announcement", updated.id, {
+      title: defaultTranslationOf(updated)?.title ?? "",
+      revision: updated.revision,
+      notify_revision: updated.notify_revision,
+    });
+    return jsonResponse(updated);
+  } catch (error) {
+    return failure(error);
+  }
+}
+
+export async function DELETE(request: Request, context: Context) {
+  try {
+    const session = await admin(request);
+    const id = await idFrom(context);
+    const revision = revisionFromRequest(request, undefined, { required: false });
+    let title = "";
+    try {
+      const current = await announcementsFetch<AdminAnnouncement>({ path: upstreamPath(id) });
+      title = defaultTranslationOf(current)?.title ?? "";
+    } catch (error) {
+      if (error instanceof AnnouncementError && error.status === 404) throw error;
+      // The audit title is best-effort; deletion still enforces draft state and If-Match upstream.
+    }
+    await announcementsFetch<void>({
+      method: "DELETE",
+      path: upstreamPath(id),
+      operator: operatorFromSession(session),
+      ifMatch: revision,
+    });
+    await recordAudit(request, "delete", "announcement", id, {
+      title,
+      ...(revision !== undefined ? { revision } : {}),
+    });
+    return new Response(null, { status: 204, headers: { "cache-control": "no-store" } });
+  } catch (error) {
+    return failure(error);
+  }
+}
