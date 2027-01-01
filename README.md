@@ -23,12 +23,12 @@ Cloudflare Access 必须保护管理页面及 `/api/admin/*`，并使用 GitHub 
 
 ## 公告服务
 
-公告管理页（`/announcements`）与公开读取接口 `/api/public/announcements` 均由服务端代理访问独立的公告服务（`axl-cloud-service` 的 `announcements`），不再读写 Supabase `announcements` 表。本地环境及部署平台需要配置：
+公告管理页（`/announcements`）与公开读取接口 `/api/public/announcements` 均由服务端代理访问独立的公告服务（`axl-cloud-service` 的 `announcements`），不再读写 Supabase `announcements` 表。旧表结构的迁移文件仍保留在 `supabase/migrations/20260905130646_create_announcements.sql`：不删除已应用的迁移，表退役应在切换完成后通过新的、时间戳更晚的迁移执行。本地环境及部署平台需要配置：
 
 - `ANNOUNCEMENTS_ORIGIN`：公告服务 origin，例如 `http://127.0.0.1:8081`。
 - `ANNOUNCEMENTS_ADMIN_TOKEN`：公告服务管理接口 Bearer 令牌，仅作为服务端配置/Vercel Secret，禁止添加 `NEXT_PUBLIC_` 前缀或提交到仓库；令牌永远不下发给浏览器。
 
-任一变量缺失时，公告管理接口与公开读取接口均返回 503（错误码 `announcements_unconfigured`）。管理接口复用 Cloudflare Access 会话做鉴权，`X-Axl-Operator` 由服务端从会话身份（邮箱优先，否则姓名）注入，不接受浏览器传入；错误统一映射为 `{ error: { code, message, details? } }`。公开读取 `/api/public/announcements` 不需要 Access，保持 `version`、`channel=stable|beta` 查询参数、`{ announcements: [...] }` 响应结构、`Cache-Control: public, max-age=7200, s-maxage=7200, stale-while-revalidate=86400`、`Cloudflare-CDN-Cache-Control: public, max-age=7200`、`CDN-Cache-Control: public, max-age=7200` 与 `Access-Control-Allow-Origin: *`；异常时返回 `Cache-Control: no-store` 与 CORS 头。
+任一变量缺失时，公告管理接口与公开读取接口均返回 503（错误码 `announcements_unconfigured`）。管理接口复用 Cloudflare Access 会话做鉴权，`X-Axl-Operator` 由服务端从会话身份（邮箱优先，否则姓名）注入，不接受浏览器传入；错误统一映射为 `{ error: { code, message, details? } }`。公开读取 `/api/public/announcements` 不需要 Access，保持 `version`、`channel=stable|beta` 查询参数、`{ announcements: [...] }` 响应结构、`Cache-Control: public, max-age=7200, s-maxage=7200, stale-while-revalidate=86400`、`Cloudflare-CDN-Cache-Control: public, max-age=7200`、`CDN-Cache-Control: public, max-age=7200` 与 `Access-Control-Allow-Origin: *`；透传上游 `ETag`/`Vary`，收到上游 `304 Not Modified` 时返回无响应体的 304 并保留缓存与 CORS 头；异常时返回 `Cache-Control: no-store` 与 CORS 头。
 
 公告管理页使用列表查看公告，支持按状态（`draft`/`scheduled`/`active`/`expired`/`withdrawn`）筛选与关键词搜索，通过弹窗创建或编辑内容，并通过行操作菜单发布、撤回或删除（仅草稿可删除）。保存现有公告不会自动改变发布状态；编辑与行操作都会携带当前版本号（`revision` 与 `If-Match`）。若服务端返回 409 `revision_conflict`（其他管理员已修改公告），界面会提示冲突并自动重新加载列表，需要重新打开编辑；删除非草稿公告会被服务端拒绝（`announcement_not_draft`）。
 
@@ -46,7 +46,14 @@ Cloudflare Access 必须保护管理页面及 `/api/admin/*`，并使用 GitHub 
 
 ### 从 Supabase 一次性迁移
 
-旧 Supabase `announcements` 表退役后，可先导出所有行（例如 `GET /rest/v1/announcements?select=*`），再转换为 `AnnouncementWrite` 逐条 `POST /v1/admin/announcements` 到公告服务。字段映射：`title`/`summary`/`content`/`action_label`/`action_url` 映射到 `translations` 中 `lang=zh-CN` 的一条翻译（`content` → `content_markdown`）；`type` 与 `priority` 原样保留；`placements` 默认 `["banner","list"]`；`target_version` 转为 `targeting.version_range: "=<version>"`（需为合法 SemVer），`target_channel` 的 `stable`/`beta` 转为 `targeting.channels` 的 `release`/`beta`，两者都为空时使用 `{all:true}`。状态映射：`draft` 保持草稿；`published` 创建后调用 publish；`archived` 创建后 publish 再 withdraw（或按需只保留草稿）。仓库提供 `scripts/migrate-supabase-announcements.mjs`：默认只读预览转换结果，传入 `--execute` 才写入公告服务，也支持 `--file <export.json>` 从本地 JSON 迁移；详见脚本头部注释。
+旧 Supabase `announcements` 表退役后，可先导出所有行（例如 `GET /rest/v1/announcements?select=*`），再转换为 `AnnouncementWrite` 逐条 `POST /v1/admin/announcements` 到公告服务。字段映射：`title`/`summary`/`content`/`action_label`/`action_url` 映射到 `translations` 中 `lang=zh-CN` 的一条翻译（`content` → `content_markdown`）；`type` 与 `priority` 原样保留；`placements` 默认 `["banner","list"]`；`target_version` 转为 `targeting.version_range: "=<version>"`（必须为严格 SemVer，否则该行转换失败并跳过），`target_channel` 的 `stable`/`beta` 转为 `targeting.channels` 的 `release`/`beta`，两者都为空时使用 `{all:true}`。状态映射：`draft` 保持草稿；`published` 创建后调用 publish；`archived` 创建后 publish 再 withdraw（或按需只保留草稿）。仓库提供 `scripts/migrate-supabase-announcements.mjs`：
+
+- 默认只读预览，输出每条公告的完整转换 JSON（不截断），便于核对投放位置、优先级、类型、定向、起止时间、默认语言与翻译；传入 `--execute` 才写入公告服务，也支持 `--file <export.json>` 从本地 JSON 迁移。
+- 转换校验按公告服务规则先去除首尾空白，并按 Unicode 码点计数：标题 1–120、摘要 ≤300、正文 1–20000、按钮文字 ≤80，按钮文字/链接需成对且链接为无凭据、无片段的 HTTP/HTTPS；`target_version` 不是严格 SemVer 时视为转换失败。转换失败/跳过的行会被列出，且脚本以非零状态退出。
+- `--execute` 使用状态文件记录旧行 id 到 `{ announcementId, stage, revision, updatedAt }` 的映射（`--state <path>`，默认当前目录 `.announcements-migration-state.json`，已加入 `.gitignore`），每一步后原子写入。重跑时 `done` 行直接跳过；已有 `announcementId` 的行会重新获取当前 revision，只补做缺失的 publish/withdraw，不会重复创建。
+- `--only <legacy-id[,legacy-id...]>` 可只处理或恢复指定旧行。
+- 创建请求遇到网络错误或 5xx（服务端可能已创建）时，脚本会分页列出所有公告，在尚未被状态文件映射的记录中查找完全匹配的 payload：唯一匹配则接管该公告并继续，零匹配标记 `unresolved`（下次运行可安全重试），多条匹配标记 `ambiguous` 并失败退出且不创建新公告。
+- 最终汇总输出 `created`/`published`/`withdrawn`/`resumed`/`reconciled`/`already_done`/`skipped`/`failed`；任何跳过或失败都会以非零状态退出。详见脚本头部注释。
 
 ### Supabase 与审计日志
 

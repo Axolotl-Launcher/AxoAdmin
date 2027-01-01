@@ -7,3 +7,4 @@ node_modules/
 .workbuddy/
 out/
 tsconfig.tsbuildinfo
+.announcements-migration-state.json

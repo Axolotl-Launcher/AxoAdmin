@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { MoreHorizontal, Pencil, Plus, RefreshCw, Save, Search, Send, Trash2, Undo2 } from "lucide-react";
 import { toast } from "sonner";
 import { PageHeader } from "@/components/dashboard/page-header";
@@ -210,25 +210,45 @@ export default function Announcements() {
   const [deleteError, setDeleteError] = useState("");
   const [busy, setBusy] = useState(false);
   const [loading, setLoading] = useState(true);
+  const loadSequence = useRef(0);
+  const loadController = useRef<AbortController | null>(null);
 
   const load = useCallback(async (filter: "all" | AnnouncementStatus) => {
+    const sequence = ++loadSequence.current;
+    loadController.current?.abort();
+    const controller = new AbortController();
+    loadController.current = controller;
     setLoading(true);
     setError("");
     try {
       const query = filter === "all" ? "" : "?status=" + encodeURIComponent(filter);
-      const result = await request<AnnouncementList>("/api/admin/announcements" + query);
+      const result = await request<AnnouncementList>("/api/admin/announcements" + query, {
+        signal: controller.signal,
+      });
+      if (sequence !== loadSequence.current) return;
       setItems(result.items);
     } catch (loadError) {
+      if (sequence !== loadSequence.current) return;
       setItems([]);
       setError(loadError instanceof Error ? loadError.message : "加载失败");
     } finally {
-      setLoading(false);
+      if (sequence === loadSequence.current) {
+        if (loadController.current === controller) loadController.current = null;
+        setLoading(false);
+      }
     }
   }, []);
 
   useEffect(() => {
     void load(statusFilter);
   }, [load, statusFilter]);
+
+  useEffect(() => {
+    return () => {
+      loadController.current?.abort();
+      loadController.current = null;
+    };
+  }, []);
 
   const visibleItems = useMemo(() => {
     const keyword = search.trim().toLowerCase();
